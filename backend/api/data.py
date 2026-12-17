@@ -16,8 +16,8 @@ def get_config(_req):
 
 def get_live(_req):
     cfg = storage.get_config()
-    data = storage.get_json("latest/data.json") or {}
-    system = storage.get_json("latest/system.json") or {}
+    data = ddb.latest("data") or {}
+    system = ddb.latest("system") or {}
     poll_s = cfg["gateway"].get("poll_interval", 20)
     now = timeutil.now_ms()
     rx = data.get("rx_ms")
@@ -192,7 +192,7 @@ def system_login(req):
 def get_system(req):
     """Latest gateway system report (hardware, network, resources, connections)."""
     _require_system(req)
-    return {"now_ms": timeutil.now_ms(), "system": storage.get_json("latest/system.json") or {}}
+    return {"now_ms": timeutil.now_ms(), "system": ddb.latest("system") or {}}
 
 
 def get_system_stats(req):

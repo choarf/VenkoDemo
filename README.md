@@ -4,9 +4,9 @@ End-to-end demo built on the **Akvo Green** edge gateway:
 
 ```
 Raspberry Pi (Akvo_Green, unchanged) ──MQTT/mTLS──▶ AWS IoT Core
-   IoT Rule  <data topic>   ─▶ Firehose ─▶ S3 raw/data/dt=YYYY-MM-DD/   (history, Athena)
-                         └▶ S3 latest/data.json                      (live view)
-   IoT Rule  <system topic> ─▶ Firehose ─▶ S3 raw/system/…  + latest/system.json
+   IoT Rule  <data topic>   ─▶ Firehose ─▶ S3 raw/data/dt=YYYY-MM-DD/   (history, Athena; flushed every 5 min)
+                         └▶ DynamoDB item LATEST/data               (live view)
+   IoT Rule  <system topic> ─▶ Firehose ─▶ S3 raw/system/…  + DynamoDB LATEST/system
 API Gateway + Lambda (Python) ◀── Web dashboard (Highcharts, S3 + CloudFront)
 DynamoDB: test events + operator comments
 EventBridge (Mon 06:00 local) ─▶ report Lambda ─▶ S3 reports/weekly/<YYYY-Www>/
@@ -56,8 +56,7 @@ Each site has two buckets (names per site in [Adding a site](#adding-a-site-anot
 |---|---|---|
 | `raw/data/dt=YYYY-MM-DD/` | IoT rule -> Firehose | Every data-topic message, one JSON line per message, tagged with `gw` (MQTT client id) and `rx_ms` (receive time) - the Athena `readings_raw` table's source |
 | `raw/system/dt=YYYY-MM-DD/` | IoT rule -> Firehose | Every system-topic message, same tagging - the `system_raw` table's source |
-| `latest/data.json` / `latest/system.json` | IoT rule's direct S3 action | The single most recent message of each, overwritten every time - what **Resumen**'s live dials and the online/offline pill read, without an Athena query |
-| `errors/iot/data/` / `errors/iot/system/` | IoT rule's `ErrorAction` | A message lands here if the Firehose/S3 action rejected it. Empty means no ingestion failures |
+| `errors/iot/data/` / `errors/iot/system/` | IoT rule's `ErrorAction` | A message lands here if the Firehose/DynamoDB action rejected it. Empty means no ingestion failures |
 | `athena-results/` | Athena (workgroup `<stack>-wg`) | Raw query result files. Expires after 7 days |
 | `config/config.json` | `tools/sync_config.py` | The sensor/gateway config the API and dashboard read - see [Changing sensors or labels](#changing-sensors-or-labels) |
 | `exports/<epoch-ms>/` | the API (`GET /export`) | Históricos' Excel/CSV export files, served via a presigned URL. Expires after 7 days |
@@ -92,7 +91,7 @@ port,baudrate,timeout,parity,stopbits,bytesize,simulate_enabled
 - **Is a site simulated right now?** Check what it's actually publishing, not just the CSV (the Pi may run an older build):
 
   ```bash
-  aws s3 cp s3://<data bucket>/latest/data.json - | python3 -c "import json,sys; print(json.load(sys.stdin).get('simulated', False))"
+  aws dynamodb get-item --table-name <AppTable> --key '{"pk":{"S":"LATEST"},"sk":{"S":"data"}}' --query Item.msg.M.simulated
   ```
 
 - **Switching a site to real sensors:** set `simulate_enabled=0`, `build --config-dir ../sites/<key>/config_data`, `tools/push_site.sh <key> pi@<pi>`, then `sudo systemctl restart akvo-green` on the Pi (a config reload alone doesn't change the mode). History recorded while simulated stays tagged `"simulated": true` in S3/Athena; reports over that period include it, so start real tests after the switch.
@@ -141,8 +140,10 @@ With the gateway running (or by publishing a sample from **AWS IoT → MQTT test
 ```bash
 BUCKET=$(aws cloudformation describe-stacks --stack-name venko-<key> \
   --query "Stacks[0].Outputs[?OutputKey=='DataBucketName'].OutputValue" --output text)
-aws s3 cp s3://$BUCKET/latest/data.json - | head -c 400; echo
-aws s3 ls s3://$BUCKET/raw/data/ --recursive | tail -3     # appears within ~60 s (Firehose buffer)
+TABLE=$(aws cloudformation describe-stack-resource --stack-name venko-<key> --logical-resource-id AppTable \
+  --query StackResourceDetail.PhysicalResourceId --output text)
+aws dynamodb get-item --table-name $TABLE --key '{"pk":{"S":"LATEST"},"sk":{"S":"data"}}' | head -c 400; echo
+aws s3 ls s3://$BUCKET/raw/data/ --recursive | tail -3     # appears within ~5 min (Firehose buffer)
 ```
 
 If nothing appears, look in `s3://$BUCKET/errors/`, and check that the gateway's IoT policy allows `iot:Publish` on those topics.
@@ -596,7 +597,9 @@ ssh pi@<pi-address> 'cd Akvo_Green && ./install.sh --skip-certs && sudo systemct
 
 ```bash
 ssh pi@<pi-address> 'journalctl -u akvo-green -n 30 --no-pager'    # "MQTT connected", no Modbus errors
-aws s3 cp s3://venko-$KEY-$ACCT-us-east-1/latest/data.json - | head -c 300; echo
+TABLE=$(aws cloudformation describe-stack-resource --stack-name venko-$KEY --logical-resource-id AppTable \
+  --query StackResourceDetail.PhysicalResourceId --output text)
+aws dynamodb get-item --table-name $TABLE --key '{"pk":{"S":"LATEST"},"sk":{"S":"data"}}' | head -c 400; echo
 ```
 
 Open the dashboard and confirm **Gateway en línea** with the dials filling in. If nothing arrives, check:
@@ -604,7 +607,7 @@ Open the dashboard and confirm **Gateway en línea** with the dials filling in. 
 - `aws.csv`'s client id and topics match the policy (step 4) and the stack (step 5);
 - `s3://<data bucket>/errors/iot/`.
 
-*cmd4:* `latest/data.json` updates every poll, `raw/data/` fills via Firehose, and payloads carry `"simulated": true`.
+*cmd4:* the DynamoDB item `LATEST/data` updates every poll, `raw/data/` fills via Firehose, and payloads carry `"simulated": true`.
 
 **10. Record the site** - write the site summary: one page with the site's URLs, API key id, buckets, IoT resources, Lambdas, Athena, gateway settings, live status and ready-to-run commands.
 
@@ -785,8 +788,8 @@ All routes require the header `X-Api-Key`. Times are epoch ms or ISO-8601.
 | Page unstyled, tabs do nothing, values "Sin datos" right after a deploy | The browser kept an older CSS/JS. Reload with Ctrl+Shift+R once. `deploy_web.sh` uploads everything with `Cache-Control: no-cache` and version-stamps every CSS/JS URL and module import (`?v=<hash of web/>`), so later deploys show at once without a hard reload |
 | Red banner "No se pudo cargar la librería de gráficas" | Highcharts (from `cdn.jsdelivr.net`) didn't load: offline or blocked network. Data, dials and tables still work; only charts are missing. `code.highcharts.com` was dropped because it answered 403 on some networks |
 | Dashboard shows "No se pudo cargar la configuración" | `web/app-config.js` values; `config/config.json` missing → run `sync_config.py` |
-| Pill says *Gateway sin datos* | Gateway running and connected? `latest/data.json` timestamp; `errors/iot/` in the bucket |
-| History empty but live works | Firehose buffers ~60 s; check `raw/data/dt=…/` exists; `PartitionStartDate` not after your data |
+| Pill says *Gateway sin datos* | Gateway running and connected? `rx_ms` of the DynamoDB item `LATEST/data`; `errors/iot/` in the bucket |
+| History empty but live works | Firehose buffers up to 5 min; check `raw/data/dt=…/` exists; `PartitionStartDate` not after your data |
 | History/alarms error "query failed" | Athena console → workgroup `venko-<key>-wg` → recent queries for the message |
 | Report stuck on *Generando reporte…* | CloudWatch log group `/venko/venko-<key>/report`; use **Reintentar** |
 | CORS error in browser console | `AllowedOrigin` must equal the exact dashboard origin |

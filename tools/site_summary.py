@@ -125,11 +125,16 @@ def collect(key: str, pi: str | None) -> dict:
     dist = try_(lambda: s.client("cloudfront").get_distribution(Id=res["WebDistribution"])["Distribution"], {})
 
     data_bucket = outputs.get("DataBucketName", "")
-    live = {}
+    # Live view: newest message per topic, item pk=LATEST sk=data|system in AppTable.
+    ddb = s.client("dynamodb")
+    msgs = {}
     for name in ("data", "system"):
-        h = try_(lambda: s3.head_object(Bucket=data_bucket, Key=f"latest/{name}.json"))
-        live[name] = h["LastModified"] if h else None
-    latest = try_(lambda: json.loads(s3.get_object(Bucket=data_bucket, Key="latest/data.json")["Body"].read()), {})
+        item = try_(lambda: ddb.get_item(TableName=res["AppTable"], Key={"pk": {"S": "LATEST"}, "sk": {"S": name}})
+                    .get("Item"), None) if res.get("AppTable") else None
+        msgs[name] = _ddb_msg(item)
+    live = {n: (datetime.fromtimestamp(m["rx_ms"] / 1000, UTC) if m.get("rx_ms") else None)
+            for n, m in msgs.items()}
+    latest = msgs["data"]
     errors = try_(lambda: s3.list_objects_v2(Bucket=data_bucket, Prefix="errors/", MaxKeys=1000).get("KeyCount", 0), None)
 
     return {
@@ -143,6 +148,21 @@ def collect(key: str, pi: str | None) -> dict:
         "live": live, "live_simulated": latest.get("simulated", False) if latest else None,
         "live_ts": latest.get("ts") if latest else None, "errors": errors,
     }
+
+
+def _ddb_msg(item) -> dict:
+    """The msg attribute of a low-level DynamoDB item as plain JSON ({} when missing)."""
+    def plain(v):
+        (kind, x), = v.items()
+        if kind == "M":
+            return {k: plain(y) for k, y in x.items()}
+        if kind == "L":
+            return [plain(y) for y in x]
+        if kind == "N":
+            return float(x) if any(c in x for c in ".eE") else int(x)
+        return None if kind == "NULL" else x
+    msg = plain(item["msg"]) if item and "msg" in item else {}
+    return json.loads(msg) if isinstance(msg, str) else msg
 
 
 def listed(v) -> str:
@@ -187,8 +207,8 @@ def render(d: dict, now: datetime) -> str:
          f"| Stack | `{stack}` ({d['status']}), samconfig env `{key}` |",
          "", "## Live data", "",
          "| | |", "|---|---|",
-         f"| `latest/data.json` | {age(d['live']['data'], now)} |",
-         f"| `latest/system.json` | {age(d['live']['system'], now)} |",
+         f"| live data (DynamoDB `LATEST/data`) | {age(d['live']['data'], now)} |",
+         f"| live system (DynamoDB `LATEST/system`) | {age(d['live']['system'], now)} |",
          f"| Last payload `ts` | {d['live_ts'] or NA} |",
          f"| Payload `simulated` | {d['live_simulated']} |",
          f"| `modbus.csv` `simulate_enabled` (local build) | {cfg_mode} |",
@@ -203,7 +223,7 @@ def render(d: dict, now: datetime) -> str:
          f"| CORS `AllowedOrigin` | `{p.get('AllowedOrigin', NA)}` |",
          "", "## S3 buckets", "",
          "| Bucket | Purpose |", "|---|---|",
-         f"| `{data_b}` | Data: `raw/` history (Athena), `latest/` live view, `config/config.json`, `reports/`, `exports/`, `errors/`. Retained if the stack is deleted |",
+         f"| `{data_b}` | Data: `raw/` history (Athena), `config/config.json`, `reports/`, `exports/`, `errors/`. Retained if the stack is deleted |",
          f"| `{web_b}` | Dashboard files + `app-config.js`; readable only through CloudFront |",
          "", "## AWS IoT", "",
          "| | |", "|---|---|",
@@ -229,7 +249,7 @@ def render(d: dict, now: datetime) -> str:
     for f in d["functions"]:
         L.append(f"| Lambda | `{f['name']}` ({f['runtime']}, updated {f['modified'] or NA}) - logs `/aws/lambda/{f['name']}` |")
     L += [f"| Weekly report schedule | `{d['schedule']}` (UTC), report timezone `{p.get('ReportTimezone', NA)}` |",
-          f"| DynamoDB (tests, comments) | `{r.get('AppTable', NA)}` |",
+          f"| DynamoDB (tests, comments, live view) | `{r.get('AppTable', NA)}` |",
           f"| Glue DB / tables | `{r.get('GlueDatabase', NA)}` / `readings_raw`, `system_raw` (from {p.get('PartitionStartDate', NA)}) |",
           f"| Athena workgroup | `{r.get('AthenaWorkGroup', NA)}` |",
           "| IAM roles | " + ", ".join(f"`{r[k]}`" for k in ("ApiFunctionRole", "ReportFunctionRole", "FirehoseRole", "IotRuleRole") if k in r) + " |",
@@ -244,8 +264,7 @@ def render(d: dict, now: datetime) -> str:
           "", "## Commands", "",
           "```bash",
           "# is data arriving?",
-          f"aws s3 ls s3://{data_b}/latest/",
-          f"aws s3 cp s3://{data_b}/latest/data.json - | head -c 300; echo",
+          f"aws dynamodb get-item --table-name {r.get('AppTable', NA)} --key '{{\"pk\":{{\"S\":\"LATEST\"}},\"sk\":{{\"S\":\"data\"}}}}' | head -c 600; echo",
           "",
           "# gateway on the Pi",
           f"ssh {pi} 'systemctl status akvo-green --no-pager; journalctl -u akvo-green -n 30 --no-pager'",

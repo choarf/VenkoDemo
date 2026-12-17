@@ -84,7 +84,7 @@ STORED = sysauth.hash_password("clave-sistema", iterations=1000)
 
 def test_system_routes_need_a_valid_token():
     with mock.patch.object(data.ddb, "system_password_hash", return_value=STORED), \
-         mock.patch.object(data.storage, "get_json", return_value={"hw_serial": "abc"}):
+         mock.patch.object(data.ddb, "latest", return_value={"hw_serial": "abc"}):
         assert call("GET", "/system")[0] == 401
         assert call("GET", "/system/stats", headers={"x-system-token": "123.bad"})[0] == 401
         token, _ = sysauth.make_token(STORED)
@@ -110,8 +110,35 @@ def test_system_without_password_configured_is_503():
 
 def test_live_has_no_system_details():
     cfg = {"gateway": {"poll_interval": 20}, "sensors": []}
-    jsons = {"latest/data.json": {"rx_ms": 1, "devices": {}}, "latest/system.json": {"rx_ms": 5, "ip_address": "10.0.0.2"}}
+    latest = {"data": {"rx_ms": 1, "devices": {}}, "system": {"rx_ms": 5, "ip_address": "10.0.0.2"}}
     with mock.patch.object(data.storage, "get_config", return_value=cfg), \
-         mock.patch.object(data.storage, "get_json", side_effect=jsons.get):
+         mock.patch.object(data.ddb, "latest", side_effect=latest.get):
         body = call("GET", "/live")[1]
     assert "system" not in body and body["system_rx_ms"] == 5
+
+
+# ------------------------------------------------------- live view storage
+def test_latest_reads_map_or_string_payload():
+    from decimal import Decimal
+    from common import ddb
+    table = mock.Mock()
+    with mock.patch.object(ddb, "_table", table):
+        table.get_item.return_value = {"Item": {"msg": {"rx_ms": Decimal("5"), "d": {"v": [Decimal("1.5")]}}}}
+        assert ddb.latest("data") == {"rx_ms": 5, "d": {"v": [1.5]}}
+        table.get_item.assert_called_with(Key={"pk": "LATEST", "sk": "data"})
+        table.get_item.return_value = {"Item": {"msg": '{"rx_ms": 7}'}}
+        assert ddb.latest("system") == {"rx_ms": 7}
+        table.get_item.return_value = {}
+        assert ddb.latest("data") is None
+
+
+def test_test_report_waits_for_firehose_flush():
+    from api import reports
+    from common import settings
+    with mock.patch.object(reports.timeutil, "now_ms", return_value=1_000_000), \
+         mock.patch.object(reports.time, "sleep") as sleep:
+        reports._wait_for_raw(1_000_000 - 10_000)  # stopped 10 s ago
+        sleep.assert_called_once_with(settings.RAW_SETTLE_S - 10)
+        sleep.reset_mock()
+        reports._wait_for_raw(1_000_000 - settings.RAW_SETTLE_S * 1000)  # regenerate of an old test
+        sleep.assert_not_called()

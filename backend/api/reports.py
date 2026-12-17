@@ -1,6 +1,7 @@
 """Report generation (report Lambda) and report listing/download (API)."""
 import json
 import logging
+import time
 
 import boto3
 
@@ -61,8 +62,17 @@ def _fmt(v):
     return "—" if n is None else round(n, 1)
 
 
+def _wait_for_raw(end_ms: int) -> None:
+    """Sleep until Firehose has flushed everything up to end_ms into raw/."""
+    wait_s = (end_ms - timeutil.now_ms()) / 1000 + settings.RAW_SETTLE_S
+    if wait_s > 0:
+        log.info("waiting %.0f s for Firehose to flush raw/", wait_s)
+        time.sleep(wait_s)
+
+
 def build_test_report(test_id: str) -> dict:
     t = ddb.get_test(test_id)
+    _wait_for_raw(t["end_ms"])
     try:
         keys = generate(
             kind="test", title=f'Reporte de prueba {t["id"]} – {t["name"]}',

@@ -114,6 +114,10 @@ Resources:
           Projection: { ProjectionType: ALL }
 
   # -------------------------------------------------------------- ingestion
+  # Each message goes to Firehose (raw/ history for Athena, flushed every 5 min:
+  # fewer, bigger files = fewer S3 PUTs and fewer GETs per Athena query) and is
+  # written as the newest item pk=LATEST, sk=data|system in AppTable (the live
+  # view; one DynamoDB write is cheaper than one S3 PUT per message).
   FirehoseRole:
     Type: AWS::IAM::Role
     Properties:
@@ -143,7 +147,7 @@ Resources:
         RoleARN: !GetAtt FirehoseRole.Arn
         Prefix: "raw/data/dt=!{timestamp:yyyy-MM-dd}/"
         ErrorOutputPrefix: "errors/firehose-data/!{firehose:error-output-type}/dt=!{timestamp:yyyy-MM-dd}/"
-        BufferingHints: { IntervalInSeconds: 60, SizeInMBs: 1 }
+        BufferingHints: { IntervalInSeconds: 300, SizeInMBs: 5 }
         CompressionFormat: UNCOMPRESSED
 
   SystemStream:
@@ -157,7 +161,7 @@ Resources:
         RoleARN: !GetAtt FirehoseRole.Arn
         Prefix: "raw/system/dt=!{timestamp:yyyy-MM-dd}/"
         ErrorOutputPrefix: "errors/firehose-system/!{firehose:error-output-type}/dt=!{timestamp:yyyy-MM-dd}/"
-        BufferingHints: { IntervalInSeconds: 60, SizeInMBs: 1 }
+        BufferingHints: { IntervalInSeconds: 300, SizeInMBs: 5 }
         CompressionFormat: UNCOMPRESSED
 
   IotRuleRole:
@@ -179,7 +183,10 @@ Resources:
                 Resource: [!GetAtt DataStream.Arn, !GetAtt SystemStream.Arn]
               - Effect: Allow
                 Action: s3:PutObject
-                Resource: [!Sub "${DataBucket.Arn}/latest/*", !Sub "${DataBucket.Arn}/errors/*"]
+                Resource: !Sub "${DataBucket.Arn}/errors/*"
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt AppTable.Arn
 
   # The gateway payload carries no gateway id, so the rule adds the MQTT client id
   # (gw) and the broker receive time in epoch ms (rx_ms), which all queries filter on.
@@ -197,9 +204,15 @@ Resources:
               DeliveryStreamName: !Ref DataStream
               RoleArn: !GetAtt IotRuleRole.Arn
               Separator: "\n"
-          - S3:
-              BucketName: !Ref DataBucket
-              Key: latest/data.json
+          - DynamoDB:
+              TableName: !Ref AppTable
+              HashKeyField: pk
+              HashKeyValue: LATEST
+              HashKeyType: STRING
+              RangeKeyField: sk
+              RangeKeyValue: data
+              RangeKeyType: STRING
+              PayloadField: msg
               RoleArn: !GetAtt IotRuleRole.Arn
         ErrorAction:
           S3:
@@ -221,9 +234,15 @@ Resources:
               DeliveryStreamName: !Ref SystemStream
               RoleArn: !GetAtt IotRuleRole.Arn
               Separator: "\n"
-          - S3:
-              BucketName: !Ref DataBucket
-              Key: latest/system.json
+          - DynamoDB:
+              TableName: !Ref AppTable
+              HashKeyField: pk
+              HashKeyValue: LATEST
+              HashKeyType: STRING
+              RangeKeyField: sk
+              RangeKeyValue: system
+              RangeKeyType: STRING
+              PayloadField: msg
               RoleArn: !GetAtt IotRuleRole.Arn
         ErrorAction:
           S3:
@@ -383,7 +402,7 @@ Resources:
         Component: reports
       FunctionName: !Sub "${AWS::StackName}-report"
       Handler: api.reports.report_handler
-      Timeout: 300
+      Timeout: 900
       MemorySize: 1024
       Policies:
         - S3CrudPolicy: { BucketName: !Ref DataBucket }

@@ -13,8 +13,12 @@ DATA_TABLE = "readings_raw"
 SYSTEM_TABLE = "system_raw"
 
 CONFIG_KEY = "config/config.json"
-LATEST_DATA_KEY = "latest/data.json"
-LATEST_SYSTEM_KEY = "latest/system.json"
+
+# Firehose flushes raw/ every RAW_FLUSH_S (infra/template.yaml BufferingHints), so
+# Athena sees a message up to that long after it arrived. A test report waits
+# this long past the test's end before querying, so its last minutes aren't lost.
+RAW_FLUSH_S = 300
+RAW_SETTLE_S = RAW_FLUSH_S + 60
 
 # Hard limits so a careless query can't run a huge Athena scan from the dashboard.
 MAX_RANGE_DAYS = 31

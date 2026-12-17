@@ -387,7 +387,9 @@ Within about a minute of starting the gateway:
 
 ```bash
 ssh pi@192.168.68.140 'journalctl -u akvo-green -n 30 --no-pager'     # "MQTT connected", no Modbus errors
-aws s3 cp s3://venko-$KEY-$ACCT-us-east-1/latest/data.json - | head -c 300; echo
+TABLE=$(aws cloudformation describe-stack-resource --stack-name venko-$KEY --logical-resource-id AppTable \
+  --query StackResourceDetail.PhysicalResourceId --output text)
+aws dynamodb get-item --table-name $TABLE --key '{"pk":{"S":"LATEST"},"sk":{"S":"data"}}' | head -c 400; echo
 ssh pi@192.168.68.140 'vcgencmd get_throttled'                        # throttled=0x0 = power OK
 ```
 
@@ -409,7 +411,7 @@ python3 tools/site_summary.py $KEY --pi pi@192.168.68.140     # writes docs/site
 - [ ] Stack `CREATE_COMPLETE`, `dashboard_url` in `aws.csv`, rebuilt
 - [ ] Overrides labelled, `deploy_web.sh` done, CORS locked
 - [ ] Pushed with `--certs`, `install.sh` run, `akvo-green` active
-- [ ] Data in `latest/data.json`, dashboard shows *Gateway en línea*
+- [ ] Data in DynamoDB `LATEST/data`, dashboard shows *Gateway en línea*
 - [ ] `site_summary.py` run, site added to both READMEs, repos committed
 
 ## Removing a site

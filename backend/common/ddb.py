@@ -3,7 +3,10 @@
   pk="TEST"               sk=<test_id>              test record (test_id sorts by start time)
   pk="STATE"              sk="ACTIVE"               pointer to the running test (only one at a time)
   pk="COMMENT#yyyy-mm-dd" sk=<iso ts>#<id>          comment; test_id attr feeds GSI by_test
+  pk="LATEST"             sk="data"|"system"        newest gateway message in attr msg, overwritten
+                                                    by the IoT rules on every message (live view)
 """
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -23,6 +26,26 @@ class Conflict(Exception):
 
 class NotFound(Exception):
     pass
+
+
+def _num(v):
+    """DynamoDB Decimals (at any depth) -> int/float."""
+    if isinstance(v, Decimal):
+        return int(v) if v == v.to_integral_value() else float(v)
+    if isinstance(v, dict):
+        return {k: _num(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_num(x) for x in v]
+    return v
+
+
+def latest(name: str) -> dict | None:
+    """Newest gateway message of a topic ("data" or "system"), None before the first one."""
+    item = _table.get_item(Key={"pk": "LATEST", "sk": name}).get("Item")
+    if not item or "msg" not in item:
+        return None
+    msg = item["msg"]
+    return json.loads(msg) if isinstance(msg, str) else _num(msg)
 
 
 def _plain(item: dict | None) -> dict | None:
